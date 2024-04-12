@@ -25,15 +25,22 @@ import pathlib
 import platform
 import shutil
 import tempfile
+import warnings
 from xml.etree import ElementTree
 
 import google.auth
 from google.cloud import storage
-from google.cloud.storage import transfer_manager
 from googleapiclient import discovery
 
 import mobly_result_converter
 import resultstore_client
+
+with warnings.catch_warnings():
+    warnings.simplefilter('ignore')
+    from google.cloud.storage import transfer_manager
+
+logging.getLogger('googleapiclient').setLevel(logging.WARNING)
+
 
 _RESULTSTORE_SERVICE_NAME = 'resultstore'
 _API_VERSION = 'v2'
@@ -49,16 +56,28 @@ _TEST_LOG_INFO = 'test_log.INFO'
 
 _RUN_IDENTIFIER = 'run_identifier'
 
+_GCS_BASE_LINK = 'https://console.cloud.google.com/storage/browser'
+
+_GCS_UPLOAD_INSTRUCTIONS = (
+    '\nAutomatic upload to GCS failed.\n'
+    'Please follow the steps below to manually upload files:\n'
+    f'\t1. Follow the link {_GCS_BASE_LINK}/%s.\n'
+    '\t2. Click "UPLOAD FOLDER".\n'
+    '\t3. Select the directory "%s" to upload.'
+)
+
 _ResultstoreTreeTags = mobly_result_converter.ResultstoreTreeTags
 _ResultstoreTreeAttributes = mobly_result_converter.ResultstoreTreeAttributes
+
+_Status = resultstore_client.Status
 
 
 @dataclasses.dataclass()
 class _TestResultInfo:
     """Info from the parsed test summary used for the Resultstore invocation."""
 
-    # True if the overall test run passed.
-    passed: bool = True
+    # Aggregate status of the overall test run.
+    status: _Status = _Status.UNKNOWN
     # Target ID for the test.
     target_id: str | None = None
 
@@ -106,20 +125,29 @@ def _get_test_result_info_from_test_xml(
     if mobly_suite_element is None:
         return test_result_info
     # Set aggregate test status
+    test_result_info.status = _Status.PASSED
+    test_class_elements = mobly_suite_element.findall(
+        f'./{_ResultstoreTreeTags.TESTSUITE.value}')
     failures = int(
         mobly_suite_element.get(_ResultstoreTreeAttributes.FAILURES.value)
     )
     errors = int(
         mobly_suite_element.get(_ResultstoreTreeAttributes.ERRORS.value))
     if failures or errors:
-        test_result_info.passed = False
+        test_result_info.status = _Status.FAILED
+    else:
+        all_skipped = all([test_case_element.get(
+            _ResultstoreTreeAttributes.RESULT.value) == 'skipped' for
+                           test_class_element in test_class_elements for
+                           test_case_element in test_class_element.findall(
+                f'./{_ResultstoreTreeTags.TESTCASE.value}')])
+        if all_skipped:
+            test_result_info.status = _Status.SKIPPED
 
     # Set target ID based on test class names and run_identifier property
     test_class_names = [
         test_class_element.get(_ResultstoreTreeAttributes.NAME.value)
-        for test_class_element in mobly_suite_element.findall(
-            f'./{_ResultstoreTreeTags.TESTSUITE.value}'
-        )
+        for test_class_element in test_class_elements
     ]
     target_id = '+'.join(test_class_names)
     properties_element = mobly_suite_element.find(
@@ -185,14 +213,32 @@ def _upload_dir_to_gcs(
         else:
             logging.debug('Uploaded %s.', file_name)
             success_paths.append(file_name)
+
+    # If all files fail to upload, something wrong happened with the GCS client.
+    # Prompt the user to manually upload the files instead.
+    if file_paths and not success_paths:
+        _prompt_user_upload(src_dir, gcs_bucket)
+        success_paths = file_paths
+
     return success_paths
+
+
+def _prompt_user_upload(src_dir: str, gcs_bucket: str) -> None:
+    """Prompts the user to manually upload files to GCS."""
+    print(_GCS_UPLOAD_INSTRUCTIONS % (gcs_bucket, src_dir))
+    while True:
+        resp = input(
+            'Once you see the message "# files successfully uploaded", '
+            'enter "Y" or "yes" to continue:')
+        if resp.lower() in ('y', 'yes'):
+            break
 
 
 def _upload_to_resultstore(
         gcs_bucket: str,
         gcs_dir: str,
         file_paths: list[str],
-        passed: bool,
+        status: _Status,
         target_id: str | None,
 ) -> None:
     """Uploads test results to Resultstore."""
@@ -209,7 +255,7 @@ def _upload_to_resultstore(
     client.create_target(target_id)
     client.create_configured_target()
     client.create_action(f'gs://{gcs_bucket}/{gcs_dir}', file_paths)
-    client.set_status(passed)
+    client.set_status(status)
     client.merge_configured_target()
     client.finalize_configured_target()
     client.merge_target()
@@ -251,13 +297,16 @@ def main():
         else args.gcs_dir
     )
     with tempfile.TemporaryDirectory() as tmp:
-        test_result_info = _convert_results(args.mobly_dir, tmp)
-        gcs_files = _upload_dir_to_gcs(tmp, args.gcs_bucket, gcs_dir_name)
+        converted_dir = os.path.join(tmp, gcs_dir_name)
+        os.mkdir(converted_dir)
+        test_result_info = _convert_results(args.mobly_dir, converted_dir)
+        gcs_files = _upload_dir_to_gcs(
+            converted_dir, args.gcs_bucket, gcs_dir_name)
     _upload_to_resultstore(
         args.gcs_bucket,
         gcs_dir_name,
         gcs_files,
-        test_result_info.passed,
+        test_result_info.status,
         args.target_id or test_result_info.target_id,
     )
 
